@@ -73,7 +73,7 @@ struct AirAuroraBubbleView: View {
                             )
                             .frame(width: 62, height: 62)
 
-                        if isRadarActive {
+                        if isRadarActive || isHoldingCard {
                             Circle()
                                 .stroke(
                                     AngularGradient(
@@ -277,11 +277,40 @@ struct FloatingHeldCardView: View {
                 }
                 .allowsHitTesting(true)
             } else {
-                VStack {
+                VStack(spacing: 12) {
                     Spacer()
+                    if let targetName, !targetName.isEmpty {
+                        Label("Destino: \(targetName)", systemImage: "paperplane.fill")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Color.black.opacity(0.62), in: Capsule())
+                    } else {
+                        Label("Esperando equipo cercano…", systemImage: "dot.radiowaves.left.and.right")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(.white.opacity(0.9))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Color.black.opacity(0.55), in: Capsule())
+                    }
+
                     cardBody(width: 210, height: 274, corner: 22)
                         .onTapGesture(perform: onTapCard)
                         .offset(y: floatUp ? -7 : 5)
+
+                    if case let .failed(errMsg) = transferState {
+                        Text(errMsg)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(HSColor.red.opacity(0.9), in: Capsule())
+                    } else if case .sending = transferState {
+                        Text("Enviando…")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(.white.opacity(0.9))
+                    }
                     Spacer()
 
                     Button(action: onCancel) {

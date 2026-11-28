@@ -1,6 +1,7 @@
 import AVFoundation
 import Combine
 import Foundation
+import UIKit
 import Vision
 
 @MainActor
@@ -32,17 +33,40 @@ final class CameraHandDetector: NSObject, ObservableObject {
         return req
     }()
 
-    private nonisolated(unsafe) var isProcessingFrame = false
-    private nonisolated(unsafe) var isConfigured = false
-    private nonisolated(unsafe) var strictModeStorage = true
-    private nonisolated(unsafe) var sensitivityStorage = 1
+    private nonisolated let syncLock = NSLock()
+    private nonisolated(unsafe) var _isProcessingFrame = false
+    private nonisolated(unsafe) var _isConfigured = false
+    private nonisolated(unsafe) var _strictModeStorage = true
+    private nonisolated(unsafe) var _sensitivityStorage = 1
+    private nonisolated(unsafe) var _allowOkHaptic = false
+    private nonisolated(unsafe) var _sessionGeneration: Int64 = 0
+    private nonisolated(unsafe) var _wantRunning = false
+    private nonisolated(unsafe) var _videoOrientation: AVCaptureVideoOrientation = .portrait
+    private nonisolated(unsafe) var videoOutput: AVCaptureVideoDataOutput?
+    private nonisolated(unsafe) var observerTokens: [NSObjectProtocol] = []
 
     var strictIntentMode: Bool = true {
-        didSet { strictModeStorage = strictIntentMode }
+        didSet {
+            syncLock.lock()
+            _strictModeStorage = strictIntentMode
+            syncLock.unlock()
+        }
     }
 
     var sensitivity: Int = 1 {
-        didSet { sensitivityStorage = sensitivity }
+        didSet {
+            syncLock.lock()
+            _sensitivityStorage = sensitivity
+            syncLock.unlock()
+        }
+    }
+
+    var allowOkHaptic: Bool = false {
+        didSet {
+            syncLock.lock()
+            _allowOkHaptic = allowOkHaptic
+            syncLock.unlock()
+        }
     }
 
     var previewSession: AVCaptureSession { session }
@@ -50,6 +74,70 @@ final class CameraHandDetector: NSObject, ObservableObject {
     override init() {
         super.init()
         refreshPermissionStatus()
+        registerSessionObservers()
+    }
+
+    deinit {
+        for token in observerTokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+
+    func refreshInterfaceOrientation() {
+        let orientation: AVCaptureVideoOrientation = switch activeInterfaceOrientation() {
+        case .landscapeLeft: .landscapeLeft
+        case .landscapeRight: .landscapeRight
+        case .portraitUpsideDown: .portraitUpsideDown
+        default: .portrait
+        }
+        syncLock.lock()
+        _videoOrientation = orientation
+        let out = videoOutput
+        syncLock.unlock()
+
+        sessionQueue.async {
+            if let conn = out?.connection(with: .video), conn.isVideoOrientationSupported {
+                conn.videoOrientation = orientation
+                if conn.isVideoMirroringSupported {
+                    conn.isVideoMirrored = true
+                }
+            }
+        }
+    }
+
+    private func activeInterfaceOrientation() -> UIInterfaceOrientation {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        return scenes.first?.interfaceOrientation ?? .portrait
+    }
+
+    private func registerSessionObservers() {
+        let nc = NotificationCenter.default
+        let t1 = nc.addObserver(forName: .AVCaptureSessionWasInterrupted, object: session, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.isRunning = false
+            }
+        }
+        let t2 = nc.addObserver(forName: .AVCaptureSessionInterruptionEnded, object: session, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.resumeIfNeeded()
+            }
+        }
+        let t3 = nc.addObserver(forName: .AVCaptureSessionRuntimeError, object: session, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.isRunning = false
+                self?.resumeIfNeeded()
+            }
+        }
+        observerTokens = [t1, t2, t3]
+    }
+
+    func resumeIfNeeded() {
+        syncLock.lock()
+        let shouldRun = _wantRunning
+        syncLock.unlock()
+        if shouldRun {
+            start()
+        }
     }
 
     func refreshPermissionStatus() {
@@ -105,30 +193,65 @@ final class CameraHandDetector: NSObject, ObservableObject {
     func start() {
         refreshPermissionStatus()
         guard authorizationStatus == .authorized else {
+            syncLock.lock()
+            _wantRunning = false
+            syncLock.unlock()
             isRunning = false
             cameraUnavailableReason = "Permiso de cámara requerido"
             return
         }
         guard hasFrontCamera else {
+            syncLock.lock()
+            _wantRunning = false
+            syncLock.unlock()
             isRunning = false
             cameraUnavailableReason = "Este equipo no dispone de cámara frontal física"
             return
         }
         cameraUnavailableReason = nil
+        refreshInterfaceOrientation()
+
+        syncLock.lock()
+        _wantRunning = true
+        _sessionGeneration &+= 1
+        let targetGen = _sessionGeneration
+        syncLock.unlock()
         isRunning = true
 
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            if !self.isConfigured {
+            self.syncLock.lock()
+            let stillWanted = self._wantRunning && self._sessionGeneration == targetGen
+            let alreadyConfigured = self._isConfigured
+            self.syncLock.unlock()
+            guard stillWanted else { return }
+
+            if !alreadyConfigured {
                 self.configureSession()
             }
-            if self.isConfigured && !self.session.isRunning {
-                self.session.startRunning()
+            self.syncLock.lock()
+            let okConfig = self._isConfigured
+            let activeNow = self._wantRunning && self._sessionGeneration == targetGen
+            self.syncLock.unlock()
+
+            if okConfig && activeNow {
+                if !self.session.isRunning {
+                    self.session.startRunning()
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    guard let self, self.isCurrentGeneration(targetGen) else { return }
+                    self.isRunning = false
+                }
             }
         }
     }
 
     func stop() {
+        syncLock.lock()
+        _wantRunning = false
+        _sessionGeneration &+= 1
+        syncLock.unlock()
         isRunning = false
         sessionQueue.async { [weak self] in
             guard let self else { return }
@@ -151,6 +274,13 @@ final class CameraHandDetector: NSObject, ObservableObject {
         }
     }
 
+    private nonisolated func isCurrentGeneration(_ gen: Int64) -> Bool {
+        syncLock.lock()
+        let valid = _wantRunning && _sessionGeneration == gen
+        syncLock.unlock()
+        return valid
+    }
+
     // MARK: - Private Camera Setup
 
     private nonisolated func configureSession() {
@@ -161,7 +291,12 @@ final class CameraHandDetector: NSObject, ObservableObject {
               let input = try? AVCaptureDeviceInput(device: device),
               session.canAddInput(input) else {
             session.commitConfiguration()
+            syncLock.lock()
+            _isConfigured = false
+            _wantRunning = false
+            syncLock.unlock()
             Task { @MainActor [weak self] in
+                self?.isRunning = false
                 self?.cameraUnavailableReason = "Cámara frontal no disponible"
             }
             return
@@ -174,42 +309,64 @@ final class CameraHandDetector: NSObject, ObservableObject {
             kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)
         ]
         output.setSampleBufferDelegate(self, queue: outputQueue)
-        if session.canAddOutput(output) {
-            session.addOutput(output)
+        guard session.canAddOutput(output) else {
+            session.commitConfiguration()
+            syncLock.lock()
+            _isConfigured = false
+            _wantRunning = false
+            syncLock.unlock()
+            Task { @MainActor [weak self] in
+                self?.isRunning = false
+                self?.cameraUnavailableReason = "No se pudo iniciar la captura de video"
+            }
+            return
         }
+        session.addOutput(output)
+        syncLock.lock()
+        let desiredOrientation = _videoOrientation
+        videoOutput = output
+        _isConfigured = true
+        syncLock.unlock()
+
         if let conn = output.connection(with: .video), conn.isVideoOrientationSupported {
-            conn.videoOrientation = .portrait
+            conn.videoOrientation = desiredOrientation
             if conn.isVideoMirroringSupported {
                 conn.isVideoMirrored = true
             }
         }
 
         session.commitConfiguration()
-        isConfigured = true
     }
 
     private nonisolated func processGeometry(
         isOpenPalm: Bool,
         isFist: Bool,
         isOkSign: Bool,
-        nowMs: Int64
+        nowMs: Int64,
+        generation: Int64,
+        strict: Bool,
+        sensitivity: Int,
+        allowOkHaptic: Bool
     ) -> GrabStateMachine.FrameDecision {
         let decision = stateMachine.onFrame(
             isOpenPalm: isOpenPalm,
             isFist: isFist,
             isOkSign: isOkSign,
-            strictIntentMode: strictModeStorage,
-            sensitivity: sensitivityStorage,
+            strictIntentMode: strict,
+            sensitivity: sensitivity,
             nowMs: nowMs
         )
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.isCurrentGeneration(generation) else { return }
             self.gestureState = decision.state
             if let haptic = decision.haptic {
                 switch haptic {
                 case .handDetected: HapticEngine.shared.handDetected()
                 case .grabSuccess: HapticEngine.shared.grabSuccess()
-                case .teleportSuccess: HapticEngine.shared.teleportSuccess()
+                case .teleportSuccess:
+                    if allowOkHaptic {
+                        HapticEngine.shared.teleportSuccess()
+                    }
                 }
             }
             if decision.grabTriggered {
@@ -223,7 +380,30 @@ final class CameraHandDetector: NSObject, ObservableObject {
         Int64(ProcessInfo.processInfo.systemUptime * 1000.0)
     }
 
-    private nonisolated static func analyzeObservation(_ obs: VNHumanHandPoseObservation) -> (openPalm: Bool, fist: Bool, okSign: Bool)? {
+    nonisolated static func evaluateStrictIntent(
+        wrist: CGPoint,
+        middleMCP: CGPoint,
+        palmScale: CGFloat,
+        sensitivity: Int
+    ) -> Bool {
+        let minScale: CGFloat = switch sensitivity {
+        case 0: 0.06
+        case 2: 0.095
+        default: 0.075
+        }
+        guard palmScale >= minScale && palmScale <= 0.78 else { return false }
+        let cx = (wrist.x + middleMCP.x) * 0.5
+        let cy = (wrist.y + middleMCP.y) * 0.5
+        let centeredX = cx >= 0.12 && cx <= 0.88
+        let centeredY = cy >= 0.08 && cy <= 0.94
+        return centeredX && centeredY
+    }
+
+    private nonisolated static func analyzeObservation(
+        _ obs: VNHumanHandPoseObservation,
+        strictIntent: Bool,
+        sensitivity: Int
+    ) -> (openPalm: Bool, fist: Bool, okSign: Bool)? {
         guard let pts = try? obs.recognizedPoints(.all) else { return nil }
         func p(_ name: VNHumanHandPoseObservation.JointName) -> CGPoint? {
             guard let pt = pts[name], pt.confidence >= 0.30 else { return nil }
@@ -242,7 +422,13 @@ final class CameraHandDetector: NSObject, ObservableObject {
         }
 
         let palmScale = max(dist(wrist, middleMCP), 0.01)
-        guard palmScale >= 0.055 && palmScale <= 0.78 else { return nil }
+        if strictIntent {
+            guard evaluateStrictIntent(wrist: wrist, middleMCP: middleMCP, palmScale: palmScale, sensitivity: sensitivity) else {
+                return (false, false, false)
+            }
+        } else {
+            guard palmScale >= 0.055 && palmScale <= 0.78 else { return nil }
+        }
 
         func isCurled(mcp: CGPoint, pip: CGPoint, tip: CGPoint) -> Bool {
             let tipToWrist = dist(tip, wrist)
@@ -261,9 +447,12 @@ final class CameraHandDetector: NSObject, ObservableObject {
         let curledCount = [indexCurled, middleCurled, ringCurled, littleCurled].filter { $0 }.count
 
         let isFist = curledCount >= 3
-        let isOpenPalm = (curledCount <= 1 &&
-            dist(indexTip, wrist) > palmScale * 1.15 &&
-            dist(middleTip, wrist) > palmScale * 1.18) || (curledCount == 0)
+        let uprightPalm = !strictIntent || (middleMCP.y > wrist.y - palmScale * 0.15)
+        let isOpenPalm = uprightPalm && (
+            (curledCount <= 1 &&
+                dist(indexTip, wrist) > palmScale * 1.15 &&
+                dist(middleTip, wrist) > palmScale * 1.18) || (curledCount == 0)
+        )
 
         var isOkSign = false
         if let thumbTip = p(.thumbTip) {
@@ -286,33 +475,55 @@ extension CameraHandDetector: AVCaptureVideoDataOutputSampleBufferDelegate {
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
-        if isProcessingFrame { return }
+        syncLock.lock()
+        if _isProcessingFrame || !_wantRunning {
+            syncLock.unlock()
+            return
+        }
+        _isProcessingFrame = true
+        let generation = _sessionGeneration
+        let strict = _strictModeStorage
+        let sensitivity = _sensitivityStorage
+        let allowOkHaptic = _allowOkHaptic
+        syncLock.unlock()
+
+        defer {
+            syncLock.lock()
+            _isProcessingFrame = false
+            syncLock.unlock()
+        }
+
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        isProcessingFrame = true
-        defer { isProcessingFrame = false }
 
         let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
         do {
             try handler.perform([handPoseRequest])
+            guard isCurrentGeneration(generation) else { return }
             let obs = handPoseRequest.results?.first
-            if let obs, let result = Self.analyzeObservation(obs) {
+            if let obs, let result = Self.analyzeObservation(obs, strictIntent: strict, sensitivity: sensitivity) {
                 Task { @MainActor [weak self] in
-                    self?.handVisible = true
+                    guard let self, self.isCurrentGeneration(generation) else { return }
+                    self.handVisible = true
                 }
                 _ = processGeometry(
                     isOpenPalm: result.openPalm,
                     isFist: result.fist,
                     isOkSign: result.okSign,
-                    nowMs: Self.uptimeMs()
+                    nowMs: Self.uptimeMs(),
+                    generation: generation,
+                    strict: strict,
+                    sensitivity: sensitivity,
+                    allowOkHaptic: allowOkHaptic
                 )
             } else {
                 let lostState = stateMachine.onTrackingLost(
-                    strictIntentMode: strictModeStorage,
+                    strictIntentMode: strict,
                     nowMs: Self.uptimeMs()
                 )
                 Task { @MainActor [weak self] in
-                    self?.handVisible = false
-                    self?.gestureState = lostState
+                    guard let self, self.isCurrentGeneration(generation) else { return }
+                    self.handVisible = false
+                    self.gestureState = lostState
                 }
             }
         } catch {

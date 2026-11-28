@@ -23,7 +23,7 @@ final class PhotoLibraryService: NSObject, ObservableObject {
     @Published private(set) var recentAssets: [PHAsset] = []
 
     private let imageManager = PHCachingImageManager()
-    private var isObserverRegistered = false
+    private nonisolated(unsafe) var isObserverRegistered = false
 
     var isAuthorized: Bool {
         authorizationStatus == .authorized || authorizationStatus == .limited
@@ -139,29 +139,34 @@ final class PhotoLibraryService: NSObject, ObservableObject {
             opts.deliveryMode = .highQualityFormat
             opts.isNetworkAccessAllowed = true
             opts.isSynchronous = false
+            let lock = NSLock()
             var resumed = false
             imageManager.requestImageDataAndOrientation(for: asset, options: opts) { data, _, _, info in
-                if resumed { return }
+                func finish(_ image: UIImage?) {
+                    lock.lock()
+                    let already = resumed
+                    if !already { resumed = true }
+                    lock.unlock()
+                    if !already {
+                        cont.resume(returning: image)
+                    }
+                }
                 let cancelled = (info?[PHImageCancelledKey] as? Bool) ?? false
                 if cancelled {
-                    resumed = true
-                    cont.resume(returning: nil)
+                    finish(nil)
                     return
                 }
                 if let data, let img = UIImage(data: data) {
-                    resumed = true
-                    cont.resume(returning: img)
+                    finish(img)
                     return
                 }
                 if let err = info?[PHImageErrorKey], err as? NSError != nil {
-                    resumed = true
-                    cont.resume(returning: nil)
+                    finish(nil)
                     return
                 }
                 let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
                 if !isDegraded {
-                    resumed = true
-                    cont.resume(returning: nil)
+                    finish(nil)
                 }
             }
         }
@@ -189,9 +194,13 @@ final class PhotoLibraryService: NSObject, ObservableObject {
     func exportAssetToTemporaryFile(_ asset: PHAsset) async -> ExportedMedia? {
         let resources = PHAssetResource.assetResources(for: asset)
         let preferredResource: PHAssetResource? = if asset.mediaType == .video {
-            resources.first(where: { $0.type == .video || $0.type == .fullSizeVideo }) ?? resources.first
+            resources.first(where: { $0.type == .fullSizeVideo })
+                ?? resources.first(where: { $0.type == .video })
+                ?? resources.first
         } else {
-            resources.first(where: { $0.type == .fullSizePhoto || $0.type == .photo }) ?? resources.first
+            resources.first(where: { $0.type == .fullSizePhoto })
+                ?? resources.first(where: { $0.type == .photo })
+                ?? resources.first
         }
 
         let stagingDir = FileManager.default.temporaryDirectory
@@ -270,6 +279,20 @@ final class PhotoLibraryService: NSObject, ObservableObject {
             return createdIdentifier
         }
         return nil
+    }
+
+    static func cleanupTemporaryFiles() {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory
+        let exportDir = tmpDir.appendingPathComponent("hs_export", isDirectory: true)
+        if let items = try? fm.contentsOfDirectory(at: exportDir, includingPropertiesForKeys: nil) {
+            for item in items { try? fm.removeItem(at: item) }
+        }
+        if let topItems = try? fm.contentsOfDirectory(at: tmpDir, includingPropertiesForKeys: nil) {
+            for item in topItems where item.lastPathComponent.hasPrefix("picker_") {
+                try? fm.removeItem(at: item)
+            }
+        }
     }
 
     private func registerObserverIfNeeded() {

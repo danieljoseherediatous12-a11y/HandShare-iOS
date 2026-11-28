@@ -61,7 +61,7 @@ struct RootContainerView: View {
             if coordinator.isHoldingCard {
                 FloatingHeldCardView(
                     previewImage: coordinator.floatingPreviewImage,
-                    stackCount: max(1, coordinator.grabbedAssets.count),
+                    stackCount: coordinator.heldCardStackCount,
                     isDocked: coordinator.isHeldCardDocked,
                     status: coordinator.status,
                     transferState: coordinator.transferState,
@@ -78,51 +78,7 @@ struct RootContainerView: View {
                 .transition(.scale(scale: 0.92).combined(with: .opacity))
             }
 
-            if coordinator.status == .waitingToCatch {
-                VStack {
-                    HStack(spacing: 10) {
-                        Image(systemName: "hand.raised.fill")
-                            .foregroundColor(Color.cyan)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Archivo listo en el aire")
-                                .font(.system(size: 13.5, weight: .bold))
-                                .foregroundColor(.white)
-                            Text("Abre la palma ✋ frente a la cámara o toca Atrapar")
-                                .font(.system(size: 11.5))
-                                .foregroundColor(.white.opacity(0.8))
-                        }
-                        Spacer()
-                        Button("Atrapar") {
-                            coordinator.commitCatchNow()
-                        }
-                        .font(.system(size: 12.5, weight: .bold))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(HSColor.blue, in: Capsule())
-                    }
-                    .padding(12)
-                    .background(Color(red: 0.08, green: 0.11, blue: 0.16).opacity(0.92),
-                                in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .stroke(Color.cyan.opacity(0.55), lineWidth: 1.2)
-                    )
-                    .padding(.horizontal, 16)
-                    .padding(.top, 54)
-                    Spacer()
-                }
-            }
-
-            if let message = coordinator.caughtBannerMessage {
-                CatchLandingOverlayView(
-                    message: message,
-                    item: coordinator.activeCatchPreviewItem
-                ) {
-                    coordinator.dismissCatchPreview()
-                }
-                .transition(.opacity)
-            }
+            catchAndBannerOverlays
         }
         .animation(.easeInOut(duration: 0.22), value: coordinator.showAlreadySelectedPill)
         .animation(.spring(response: 0.38, dampingFraction: 0.8), value: coordinator.isHoldingCard)
@@ -185,7 +141,7 @@ struct RootContainerView: View {
                 if coordinator.isHoldingCard {
                     FloatingHeldCardView(
                         previewImage: coordinator.floatingPreviewImage,
-                        stackCount: max(1, coordinator.grabbedAssets.count),
+                        stackCount: coordinator.heldCardStackCount,
                         isDocked: coordinator.isHeldCardDocked,
                         status: coordinator.status,
                         transferState: coordinator.transferState,
@@ -200,17 +156,80 @@ struct RootContainerView: View {
                         }
                     )
                 }
+
+                catchAndBannerOverlays
             }
         }
         .onAppear {
-            coordinator.startNetworking()
+            if prefs.hasCompletedOnboarding {
+                coordinator.startNetworking()
+            }
+        }
+        .onChange(of: coordinator.autoOpenedAsset) { asset in
+            if let asset {
+                viewerAssetBox = ViewerAssetBox(asset: asset)
+                coordinator.autoOpenedAsset = nil
+            }
         }
         .onChange(of: scenePhase) { phase in
             if phase == .active {
                 photos.refreshAuthorization()
                 coordinator.detector.refreshPermissionStatus()
-                coordinator.lan.refreshDiscovery()
+                coordinator.detector.refreshInterfaceOrientation()
+                coordinator.detector.resumeIfNeeded()
+                if prefs.hasCompletedOnboarding {
+                    coordinator.lan.refreshDiscovery()
+                }
             }
+        }
+    }
+
+    @ViewBuilder
+    private var catchAndBannerOverlays: some View {
+        if coordinator.status == .waitingToCatch {
+            VStack {
+                HStack(spacing: 10) {
+                    Image(systemName: "hand.raised.fill")
+                        .foregroundColor(Color.cyan)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Archivo listo en el aire")
+                            .font(.system(size: 13.5, weight: .bold))
+                            .foregroundColor(.white)
+                        Text("Abre la palma ✋ frente a la cámara o toca Atrapar")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(.white.opacity(0.8))
+                    }
+                    Spacer()
+                    Button("Atrapar") {
+                        coordinator.commitCatchNow()
+                    }
+                    .font(.system(size: 12.5, weight: .bold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(HSColor.blue, in: Capsule())
+                }
+                .padding(12)
+                .background(Color(red: 0.08, green: 0.11, blue: 0.16).opacity(0.92),
+                            in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .stroke(Color.cyan.opacity(0.55), lineWidth: 1.2)
+                )
+                .padding(.horizontal, 16)
+                .padding(.top, 54)
+                Spacer()
+            }
+        }
+
+        if let message = coordinator.caughtBannerMessage {
+            CatchLandingOverlayView(
+                message: message,
+                item: coordinator.activeCatchPreviewItem
+            ) {
+                coordinator.dismissCatchPreview()
+            }
+            .transition(.opacity)
         }
     }
 

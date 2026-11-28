@@ -273,4 +273,211 @@ final class LanProtocolAndStateMachineTests: XCTestCase {
         XCTAssertEqual(decodedFrame?.payloadId, 77)
         XCTAssertEqual(String(data: decodedFrame?.body ?? Data(), encoding: .utf8), "HS_CTRL:DROP_CONFIRMED")
     }
+
+    func testCorrectedMetadataAlwaysSanitizesMaliciousFilename() {
+        let unknownHeader = Data("PLAIN_TEXT_DATA".utf8)
+        let badUnknown = HandShareFileMetadata(
+            fileName: "../../../../etc/passwd",
+            mimeType: "application/octet-stream",
+            sizeBytes: 128,
+            payloadId: 1
+        )
+        let fixedUnknown = HandShareFileMetadata.corrected(forHeader: unknownHeader, metadata: badUnknown)
+        XCTAssertFalse(fixedUnknown.fileName.contains(".."))
+        XCTAssertFalse(fixedUnknown.fileName.contains("/"))
+
+        let jpgHeader = Data([0xFF, 0xD8, 0xFF, 0xE0, 0, 0, 0, 0, 0, 0, 0, 0])
+        let badSameFamily = HandShareFileMetadata(
+            fileName: "../secret/photo.jpg",
+            mimeType: "image/jpeg",
+            sizeBytes: 256,
+            payloadId: 2
+        )
+        let fixedJpg = HandShareFileMetadata.corrected(forHeader: jpgHeader, metadata: badSameFamily)
+        XCTAssertFalse(fixedJpg.fileName.contains(".."))
+        XCTAssertFalse(fixedJpg.fileName.contains("/"))
+        XCTAssertEqual(fixedJpg.fileName, "photo.jpg")
+    }
+
+    func testParseHostAndPortVariants() {
+        let plain = LanProtocol.parseHostAndPort("192.168.1.25")
+        XCTAssertEqual(plain?.host, "192.168.1.25")
+        XCTAssertEqual(plain?.port, 47832)
+
+        let custom = LanProtocol.parseHostAndPort(" 192.168.1.25:49000 ")
+        XCTAssertEqual(custom?.host, "192.168.1.25")
+        XCTAssertEqual(custom?.port, 49000)
+
+        let v6 = LanProtocol.parseHostAndPort("[fe80::1%en0]:48123")
+        XCTAssertEqual(v6?.host, "fe80::1%en0")
+        XCTAssertEqual(v6?.port, 48123)
+
+        XCTAssertNil(LanProtocol.parseHostAndPort("   "))
+    }
+
+    @MainActor
+    func testBonjourServiceNameAllowsMultipleIphonesAndSkipsSelf() {
+        let ownId = "ios_iphone_aaaa1111"
+        let otherIphoneId = "ios_iphone_bbbb2222"
+        let ownService = LanTransportService.bonjourServiceName(forPeerId: ownId)
+        let otherService = LanTransportService.bonjourServiceName(forPeerId: otherIphoneId)
+
+        XCTAssertTrue(LanTransportService.shouldIgnoreBonjourService(name: ownService, localPeerId: ownId))
+        XCTAssertFalse(LanTransportService.shouldIgnoreBonjourService(name: otherService, localPeerId: ownId))
+        XCTAssertFalse(LanTransportService.shouldIgnoreBonjourService(name: "HandShare-GalaxyA22-9f12", localPeerId: ownId))
+    }
+
+    func testStrictIntentGeometryCenteringAndScale() {
+        XCTAssertFalse(CameraHandDetector.evaluateStrictIntent(
+            wrist: CGPoint(x: 0.04, y: 0.5),
+            middleMCP: CGPoint(x: 0.05, y: 0.65),
+            palmScale: 0.15,
+            sensitivity: 1
+        ))
+        XCTAssertFalse(CameraHandDetector.evaluateStrictIntent(
+            wrist: CGPoint(x: 0.5, y: 0.5),
+            middleMCP: CGPoint(x: 0.5, y: 0.55),
+            palmScale: 0.05,
+            sensitivity: 2
+        ))
+        XCTAssertTrue(CameraHandDetector.evaluateStrictIntent(
+            wrist: CGPoint(x: 0.5, y: 0.4),
+            middleMCP: CGPoint(x: 0.5, y: 0.6),
+            palmScale: 0.20,
+            sensitivity: 1
+        ))
+    }
+
+    @MainActor
+    func testRealLanTransportConnectManualAndMultiChunkTransferNoDeadlock() async throws {
+        final class MockPeerState: @unchecked Sendable {
+            let lock = NSLock()
+            var rxBuffer = Data()
+            var receivedChunks = Data()
+            var receivedMeta: HandShareFileMetadata?
+        }
+
+        let readyExp = expectation(description: "Mock peer listener ready")
+        let fileDoneExp = expectation(description: "Mock peer received full file and sent ACK")
+        let queue = DispatchQueue(label: "com.handshare.tests.mockpeer")
+        let state = MockPeerState()
+
+        let listener = try NWListener(using: .tcp, on: .any)
+        let remotePeerId = "android_loopback_peer"
+
+        listener.stateUpdateHandler = { stateUpdate in
+            if case .ready = stateUpdate { readyExp.fulfill() }
+        }
+        listener.newConnectionHandler = { conn in
+            conn.stateUpdateHandler = { st in
+                if case .ready = st {
+                    let hello = LanPeerBeacon(
+                        id: remotePeerId,
+                        name: "Pixel Loopback",
+                        isDesktop: false,
+                        os: "android",
+                        tcpPort: Int(listener.port?.rawValue ?? 47832)
+                    )
+                    if let pkt = LanProtocol.encodeFrame(
+                        type: LanFrameType.hello.rawValue,
+                        payloadId: 0,
+                        body: LanProtocol.encodeHelloJson(hello)
+                    ) {
+                        conn.send(content: pkt, completion: .contentProcessed { _ in })
+                    }
+                }
+            }
+            conn.start(queue: queue)
+            func readLoop() {
+                conn.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { data, _, isComplete, err in
+                    if let data, !data.isEmpty {
+                        state.lock.lock()
+                        state.rxBuffer.append(data)
+                        var frames: [LanFrame] = []
+                        while case let .decoded(frame) = LanProtocol.consumeNextFrame(from: &state.rxBuffer) {
+                            frames.append(frame)
+                        }
+                        state.lock.unlock()
+
+                        for frame in frames {
+                            switch LanFrameType(rawValue: frame.type) {
+                            case .fileMeta:
+                                state.lock.lock()
+                                state.receivedMeta = HandShareFileMetadata.fromBytes(frame.body)
+                                state.lock.unlock()
+                            case .fileChunk:
+                                state.lock.lock()
+                                state.receivedChunks.append(frame.body)
+                                state.lock.unlock()
+                            case .fileEnd:
+                                if let ack = LanProtocol.encodeFrame(
+                                    type: LanFrameType.fileAck.rawValue,
+                                    payloadId: frame.payloadId,
+                                    body: Data([1])
+                                ) {
+                                    conn.send(content: ack, completion: .contentProcessed { _ in
+                                        fileDoneExp.fulfill()
+                                    })
+                                } else {
+                                    fileDoneExp.fulfill()
+                                }
+                            default:
+                                break
+                            }
+                        }
+                    }
+                    if !isComplete && err == nil {
+                        readLoop()
+                    }
+                }
+            }
+            readLoop()
+        }
+        listener.start(queue: queue)
+        defer { listener.cancel() }
+
+        await fulfillment(of: [readyExp], timeout: 5.0)
+        guard let port = listener.port else {
+            return XCTFail("Missing mock peer port")
+        }
+
+        let lan = LanTransportService.shared
+        defer { lan.stop() }
+        let peerExp = expectation(description: "connectManual succeeds without serial ioQueue deadlock")
+        var connectedPeer: HandSharePeer?
+        lan.connectManual(ip: "127.0.0.1", port: Int(port.rawValue)) { peer in
+            connectedPeer = peer
+            peerExp.fulfill()
+        }
+        await fulfillment(of: [peerExp], timeout: 4.0)
+        let peer = try XCTUnwrap(connectedPeer)
+        XCTAssertEqual(peer.peerId, remotePeerId)
+
+        var sampleBytes = Data([0xFF, 0xD8, 0xFF, 0xE0])
+        sampleBytes.append(Data(repeating: 0xAB, count: 200_000))
+        let tmpFile = FileManager.default.temporaryDirectory.appendingPathComponent("hs_loopback_\(UUID().uuidString).jpg")
+        try sampleBytes.write(to: tmpFile)
+        defer { try? FileManager.default.removeItem(at: tmpFile) }
+
+        let sendMeta = HandShareFileMetadata(
+            fileName: "loopback_test.jpg",
+            mimeType: "image/jpeg",
+            sizeBytes: Int64(sampleBytes.count),
+            payloadId: 0
+        )
+        let ok = await lan.sendFileBlocking(
+            endpointId: peer.endpointId,
+            fileURL: tmpFile,
+            metadata: sendMeta
+        ) { _, _ in }
+
+        XCTAssertTrue(ok)
+        await fulfillment(of: [fileDoneExp], timeout: 4.0)
+        state.lock.lock()
+        let gotMeta = state.receivedMeta
+        let gotChunks = state.receivedChunks
+        state.lock.unlock()
+        XCTAssertEqual(gotMeta?.fileName, "loopback_test.jpg")
+        XCTAssertEqual(gotChunks, sampleBytes)
+    }
 }

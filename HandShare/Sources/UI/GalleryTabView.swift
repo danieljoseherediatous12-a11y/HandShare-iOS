@@ -44,20 +44,6 @@ struct GalleryTabView: View {
             VStack(spacing: 0) {
                 LargeTitleBar(title: "Galería") {
                     HStack(spacing: 8) {
-                        if selectionMode && !selectedIds.isEmpty {
-                            Button {
-                                sendSelectedBatch()
-                            } label: {
-                                Text("Enviar")
-                                    .font(.system(size: 13, weight: .bold))
-                                    .foregroundColor(.white)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 7)
-                                    .background(HSColor.blue, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            }
-                            .buttonStyle(.plain)
-                        }
-
                         Button {
                             HapticEngine.shared.subtleTap()
                             withAnimation {
@@ -263,7 +249,7 @@ struct GalleryTabView: View {
     private func sendSelectedBatch() {
         HapticEngine.shared.grabSuccess()
         let assets = selectedIds.compactMap { id in
-            filteredAssets.first(where: { $0.localIdentifier == id })
+            photos.assets.first(where: { $0.localIdentifier == id })
         }
         selectionMode = false
         selectedIds.removeAll()

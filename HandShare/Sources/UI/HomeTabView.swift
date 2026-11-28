@@ -65,6 +65,8 @@ struct HomeTabView: View {
                 ) {
                     if !photos.isAuthorized {
                         Task { _ = await photos.requestAuthorizationOrOpenSettings() }
+                    } else if !lan.isWifiAvailable {
+                        onOpenManualConnect()
                     } else {
                         withAnimation { activeTab = .gallery }
                     }

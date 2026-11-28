@@ -19,8 +19,11 @@ struct DevicesTabView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 LargeTitleBar(title: "Dispositivos") {
-                    CircleIconButton(icon: "arrow.clockwise", tint: HSColor.blue, accessibilityTitle: "Actualizar dispositivos") {
-                        lan.refreshDiscovery()
+                    HStack(spacing: 10) {
+                        CircleIconButton(icon: "link.badge.plus", tint: HSColor.indigo, accessibilityTitle: "Conectar manualmente por IP", action: onOpenManualConnect)
+                        CircleIconButton(icon: "arrow.clockwise", tint: HSColor.blue, accessibilityTitle: "Actualizar dispositivos") {
+                            lan.refreshDiscovery()
+                        }
                     }
                 }
 
@@ -104,18 +107,18 @@ struct DevicesTabView: View {
     }
 
     private func connectDirectIp() {
-        let trimmed = manualIp.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !connectingManual else { return }
+        guard let parsed = LanProtocol.parseHostAndPort(manualIp, defaultPort: LanProtocol.tcpPort),
+              !connectingManual else { return }
         hideKeyboard()
         connectingManual = true
         manualStatusMessage = nil
-        lan.connectManual(ip: trimmed, port: LanProtocol.tcpPort) { peer in
+        lan.connectManual(ip: parsed.host, port: parsed.port) { peer in
             connectingManual = false
             if let peer {
                 coordinator.selectPeer(peer)
                 manualIp = ""
             } else {
-                manualStatusMessage = "Sin respuesta en \(trimmed):\(LanProtocol.tcpPort)"
+                manualStatusMessage = "Sin respuesta en \(parsed.host):\(parsed.port)"
             }
         }
     }
@@ -448,7 +451,7 @@ struct DeviceProfileAndEngineSheetView: View {
                     VStack(spacing: 2) {
                         Text("HandShare Air Hop")
                             .font(.system(size: 24, weight: .bold))
-                        Text("Versión 1.0 • Motor Apple Vision Gesture IA")
+                        Text("Versión \(appVersionString) • Motor Apple Vision Gesture IA")
                             .font(.system(size: 13))
                             .foregroundColor(HSColor.secondary)
                     }
@@ -533,6 +536,12 @@ struct DeviceProfileAndEngineSheetView: View {
                 }
             }
         }
+    }
+
+    private var appVersionString: String {
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
+        return "\(short) (\(build))"
     }
 
     private func statCard(_ icon: String, _ tint: Color, _ count: Int, _ label: String) -> some View {
@@ -746,19 +755,26 @@ struct ManualConnectSheetView: View {
     }
 
     private func connectSheetNow() {
-        let trimmedIp = ipAddress.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedIp.isEmpty, !isConnecting else { return }
+        guard let parsed = LanProtocol.parseHostAndPort(ipAddress, defaultPort: LanProtocol.tcpPort),
+              !isConnecting else { return }
         hideKeyboard()
-        let port = Int(portText) ?? LanProtocol.tcpPort
+        let typedPort = Int(portText.trimmingCharacters(in: .whitespacesAndNewlines))
+        let port = if ipAddress.contains(":"), parsed.port != LanProtocol.tcpPort {
+            parsed.port
+        } else if let typedPort, (1...65535).contains(typedPort) {
+            typedPort
+        } else {
+            LanProtocol.tcpPort
+        }
         isConnecting = true
         errorMessage = nil
-        coordinator.lan.connectManual(ip: trimmedIp, port: port) { peer in
+        coordinator.lan.connectManual(ip: parsed.host, port: port) { peer in
             isConnecting = false
             if let peer {
                 coordinator.selectPeer(peer)
                 onDismiss()
             } else {
-                errorMessage = "No respondió ningún HandShare en \(trimmedIp):\(port)."
+                errorMessage = "No respondió ningún HandShare en \(parsed.host):\(port)."
             }
         }
     }

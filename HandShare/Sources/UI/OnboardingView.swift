@@ -153,6 +153,7 @@ struct OnboardingView: View {
     }
 
     private func finish() {
+        coordinator.detector.stop()
         coordinator.startNetworking()
         coordinator.prefs.hasCompletedOnboarding = true
         onFinished?()
@@ -192,7 +193,7 @@ struct OnboardingView: View {
                         title: "Cámara Frontal IA",
                         subtitle: cameraSubtitle,
                         actionTitle: detector.isDeniedOrRestricted ? "Ajustes" : "Activar",
-                        granted: detector.cameraPermissionGranted
+                        granted: cameraReadyOrNotApplicable
                     ) {
                         Task { _ = await detector.requestPermissionOrOpenSettings() }
                     }
@@ -202,7 +203,7 @@ struct OnboardingView: View {
                         tint: HSColor.indigo,
                         title: "Red Local Wi‑Fi",
                         subtitle: lan.isWifiAvailable
-                            ? "Puertos \(LanProtocol.udpDiscoveryPort) / \(lan.activeTcpPort) activos"
+                            ? "Wi‑Fi activo · TCP \(lan.activeTcpPort) (permite Red local si iOS pregunta)"
                             : "Conéctate al Wi‑Fi o revisa Red local en Ajustes",
                         actionTitle: "Ajustes",
                         granted: lan.isWifiAvailable

@@ -19,7 +19,8 @@ final class LanTransportService: ObservableObject {
     var onIncomingFileReady: ((String, StagedIncomingItem) -> Void)?
     var onPeerConnected: ((HandSharePeer) -> Void)?
 
-    private nonisolated let ioQueue = DispatchQueue(label: "com.handshare.lan.io", qos: .userInitiated)
+    private nonisolated let nwQueue = DispatchQueue(label: "com.handshare.lan.nw", qos: .userInitiated)
+    private nonisolated let txQueue = DispatchQueue(label: "com.handshare.lan.tx", qos: .userInitiated, attributes: .concurrent)
     private nonisolated let udpRxQueue = DispatchQueue(label: "com.handshare.lan.udprx", qos: .utility)
 
     private var pathMonitor: NWPathMonitor?
@@ -28,6 +29,7 @@ final class LanTransportService: ObservableObject {
     private var beaconTimer: DispatchSourceTimer?
 
     private nonisolated(unsafe) var isStarted = false
+    private nonisolated let udpLock = NSLock()
     private nonisolated(unsafe) var udpSocketFd: Int32 = -1
     private nonisolated(unsafe) var udpStopFlag = false
 
@@ -35,8 +37,18 @@ final class LanTransportService: ObservableObject {
     private nonisolated(unsafe) var peerRecords: [String: PeerRecord] = [:]
     private nonisolated(unsafe) var sessions: [String: TcpPeerSession] = [:]
     private nonisolated(unsafe) var pendingOutbound: [TcpPeerSession] = []
+    private nonisolated(unsafe) var recentBonjourDials: [String: Date] = [:]
+    private nonisolated(unsafe) var tcpFallbackAttempted = false
 
     nonisolated let localPeerId: String
+
+    nonisolated static func bonjourServiceName(forPeerId peerId: String) -> String {
+        "HandShare-\(peerId)"
+    }
+
+    nonisolated static func shouldIgnoreBonjourService(name: String, localPeerId: String) -> Bool {
+        name == bonjourServiceName(forPeerId: localPeerId)
+    }
 
     private final class PeerRecord {
         let endpointId: String
@@ -87,18 +99,83 @@ final class LanTransportService: ObservableObject {
     private final class TcpPeerSession {
         let id = UUID()
         let connection: NWConnection
+        let isInbound: Bool
         weak var owner: LanTransportService?
-        var endpointId: String?
-        var remoteHost: String?
-        var rxBuffer = Data()
-        var incoming: [Int64: IncomingFileState] = [:]
-        var ackWaiters: [Int64: DispatchSemaphore] = [:]
-        var isClosed = false
-        private let sendLock = NSLock()
 
-        init(connection: NWConnection, owner: LanTransportService) {
+        private let lock = NSLock()
+        private var _endpointId: String?
+        private var _remoteHost: String?
+        private var rxBuffer = Data()
+        private var incoming: [Int64: IncomingFileState] = [:]
+        private var ackWaiters: [Int64: DispatchSemaphore] = [:]
+        private var helloWaiters: [DispatchSemaphore] = []
+        private var _isClosed = false
+        private var activeTxCount = 0
+
+        var endpointId: String? {
+            get { lock.lock(); defer { lock.unlock() }; return _endpointId }
+            set { lock.lock(); _endpointId = newValue; lock.unlock() }
+        }
+
+        var remoteHost: String? {
+            get { lock.lock(); defer { lock.unlock() }; return _remoteHost }
+            set { lock.lock(); _remoteHost = newValue; lock.unlock() }
+        }
+
+        var isClosed: Bool {
+            lock.lock(); defer { lock.unlock() }; return _isClosed
+        }
+
+        var isTransferring: Bool {
+            lock.lock(); defer { lock.unlock() }
+            return activeTxCount > 0 || !incoming.isEmpty
+        }
+
+        init(connection: NWConnection, owner: LanTransportService, isInbound: Bool) {
             self.connection = connection
             self.owner = owner
+            self.isInbound = isInbound
+        }
+
+        func beginTx() {
+            lock.lock()
+            activeTxCount += 1
+            lock.unlock()
+        }
+
+        func endTx() {
+            lock.lock()
+            activeTxCount = max(0, activeTxCount - 1)
+            lock.unlock()
+        }
+
+        func waitUntilHello(timeout: TimeInterval) -> String? {
+            let sem = DispatchSemaphore(value: 0)
+            lock.lock()
+            if let ep = _endpointId {
+                lock.unlock()
+                return ep
+            }
+            if _isClosed {
+                lock.unlock()
+                return nil
+            }
+            helloWaiters.append(sem)
+            lock.unlock()
+
+            _ = sem.wait(timeout: .now() + timeout)
+            lock.lock()
+            let ep = _endpointId
+            lock.unlock()
+            return ep
+        }
+
+        private func notifyHelloWaiters() {
+            lock.lock()
+            let waiters = helloWaiters
+            helloWaiters.removeAll()
+            lock.unlock()
+            for sem in waiters { sem.signal() }
         }
 
         func start() {
@@ -121,67 +198,76 @@ final class LanTransportService: ObservableObject {
                     break
                 }
             }
-            connection.start(queue: owner.ioQueue)
+            connection.start(queue: owner.nwQueue)
         }
 
         func sendFrame(type: UInt8, payloadId: Int64, body: Data = Data()) -> Bool {
             guard let packet = LanProtocol.encodeFrame(type: type, payloadId: payloadId, body: body) else {
                 return false
             }
-            sendLock.lock()
-            let closed = isClosed
-            sendLock.unlock()
+            lock.lock()
+            let closed = _isClosed
+            lock.unlock()
             if closed { return false }
 
             let sem = DispatchSemaphore(value: 0)
-            var ok = true
+            let stateBox = NSLock()
+            var completedOk = false
             connection.send(content: packet, completion: .contentProcessed { err in
-                if err != nil { ok = false }
+                stateBox.lock()
+                completedOk = (err == nil)
+                stateBox.unlock()
                 sem.signal()
             })
-            _ = sem.wait(timeout: .now() + 20)
-            return ok
+            let waited = sem.wait(timeout: .now() + 20)
+            stateBox.lock()
+            let result = (waited == .success) && completedOk
+            stateBox.unlock()
+            return result
         }
 
         func sendFrameAsync(type: UInt8, payloadId: Int64, body: Data = Data()) {
             guard let packet = LanProtocol.encodeFrame(type: type, payloadId: payloadId, body: body) else {
                 return
             }
-            sendLock.lock()
-            let closed = isClosed
-            sendLock.unlock()
+            lock.lock()
+            let closed = _isClosed
+            lock.unlock()
             if closed { return }
             connection.send(content: packet, completion: .contentProcessed { _ in })
         }
 
         func prepareAck(payloadId: Int64) -> DispatchSemaphore {
             let sem = DispatchSemaphore(value: 0)
-            sendLock.lock()
+            lock.lock()
             ackWaiters[payloadId] = sem
-            sendLock.unlock()
+            lock.unlock()
             return sem
         }
 
         func popAck(payloadId: Int64) {
-            sendLock.lock()
+            lock.lock()
             ackWaiters.removeValue(forKey: payloadId)
-            sendLock.unlock()
+            lock.unlock()
         }
 
         func close(notify: Bool) {
-            sendLock.lock()
-            if isClosed {
-                sendLock.unlock()
+            lock.lock()
+            if _isClosed {
+                lock.unlock()
                 return
             }
-            isClosed = true
-            let waiters = Array(ackWaiters.values)
+            _isClosed = true
+            let ackList = Array(ackWaiters.values)
             ackWaiters.removeAll()
+            let helloList = helloWaiters
+            helloWaiters.removeAll()
             let openFiles = Array(incoming.values)
             incoming.removeAll()
-            sendLock.unlock()
+            lock.unlock()
 
-            for sem in waiters { sem.signal() }
+            for sem in ackList { sem.signal() }
+            for sem in helloList { sem.signal() }
             for item in openFiles {
                 try? item.handle.close()
                 try? FileManager.default.removeItem(at: item.tempURL)
@@ -193,7 +279,7 @@ final class LanTransportService: ObservableObject {
             }
         }
 
-        private func sendHello(owner: LanTransportService) {
+        func sendHello(owner: LanTransportService) {
             let beacon = owner.buildLocalBeaconSync()
             let data = LanProtocol.encodeHelloJson(beacon)
             sendFrameAsync(type: LanFrameType.hello.rawValue, payloadId: 0, body: data)
@@ -203,8 +289,8 @@ final class LanTransportService: ObservableObject {
             connection.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { [weak self] data, _, isComplete, error in
                 guard let self else { return }
                 if let data, !data.isEmpty {
-                    self.rxBuffer.append(data)
-                    if !self.drainFrames() {
+                    let ok = self.appendAndDrainFrames(data)
+                    if !ok {
                         self.close(notify: true)
                         return
                     }
@@ -217,17 +303,29 @@ final class LanTransportService: ObservableObject {
             }
         }
 
-        private func drainFrames() -> Bool {
+        private func appendAndDrainFrames(_ data: Data) -> Bool {
+            var framesToHandle: [LanFrame] = []
+            lock.lock()
+            rxBuffer.append(data)
+            var invalid = false
             while true {
                 switch LanProtocol.consumeNextFrame(from: &rxBuffer) {
                 case .incomplete:
-                    return true
+                    break
                 case .invalidMagic, .invalidLength:
-                    return false
+                    invalid = true
                 case let .decoded(frame):
-                    handleFrame(frame)
+                    framesToHandle.append(frame)
+                    continue
                 }
+                break
             }
+            lock.unlock()
+            if invalid { return false }
+            for frame in framesToHandle {
+                handleFrame(frame)
+            }
+            return true
         }
 
         private func handleFrame(_ frame: LanFrame) {
@@ -240,7 +338,11 @@ final class LanTransportService: ObservableObject {
                     return
                 }
                 let hostIp = cleanHostIp(remoteHost) ?? owner.lookupPeerIp(peerId: beacon.id) ?? "local"
-                owner.registerConnectedSession(self, beacon: beacon, ip: hostIp)
+                let accepted = owner.registerConnectedSession(self, beacon: beacon, ip: hostIp)
+                notifyHelloWaiters()
+                if !accepted {
+                    close(notify: false)
+                }
 
             case .ctrl:
                 guard let ep = endpointId,
@@ -249,61 +351,104 @@ final class LanTransportService: ObservableObject {
                 owner.handleIncomingControl(endpointId: ep, command: cmd, session: self)
 
             case .fileMeta:
-                guard let meta = HandShareFileMetadata.fromBytes(frame.body) else { return }
-                let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-                    ?? FileManager.default.temporaryDirectory
-                let incomingDir = cacheDir.appendingPathComponent("lan_incoming", isDirectory: true)
+                guard let meta = HandShareFileMetadata.fromBytes(frame.body),
+                      meta.sizeBytes >= 0,
+                      meta.sizeBytes <= LanProtocol.maxFileBytes else { return }
+                let incomingDir = LanTransportService.incomingCacheDirectory()
                 try? FileManager.default.createDirectory(at: incomingDir, withIntermediateDirectories: true)
                 let safeName = LanProtocol.sanitizeFilename(meta.fileName)
+                let cleanMeta = HandShareFileMetadata(
+                    fileName: safeName,
+                    mimeType: meta.mimeType,
+                    sizeBytes: meta.sizeBytes,
+                    payloadId: meta.payloadId
+                )
                 let tempURL = incomingDir.appendingPathComponent("lan_\(meta.payloadId)_\(safeName)")
                 FileManager.default.createFile(atPath: tempURL.path, contents: nil)
                 guard let handle = try? FileHandle(forWritingTo: tempURL) else { return }
-                incoming[frame.payloadId] = IncomingFileState(tempURL: tempURL, metadata: meta, handle: handle)
+
+                lock.lock()
+                let previous = incoming.removeValue(forKey: frame.payloadId)
+                incoming[frame.payloadId] = IncomingFileState(tempURL: tempURL, metadata: cleanMeta, handle: handle)
+                lock.unlock()
+
+                if let previous {
+                    try? previous.handle.close()
+                    try? FileManager.default.removeItem(at: previous.tempURL)
+                }
 
             case .fileChunk:
-                guard let state = incoming[frame.payloadId] else { return }
+                lock.lock()
+                guard let state = incoming[frame.payloadId] else {
+                    lock.unlock()
+                    return
+                }
+                let nextSize = state.receivedBytes + Int64(frame.body.count)
+                if nextSize > LanProtocol.maxFileBytes {
+                    incoming.removeValue(forKey: frame.payloadId)
+                    lock.unlock()
+                    try? state.handle.close()
+                    try? FileManager.default.removeItem(at: state.tempURL)
+                    sendFrameAsync(type: LanFrameType.fileAck.rawValue, payloadId: frame.payloadId, body: Data([0]))
+                    return
+                }
+                var writeFailed = false
+                var emitTuple: (String, Int64, Int64)?
                 do {
                     try state.handle.write(contentsOf: frame.body)
-                    state.receivedBytes += Int64(frame.body.count)
+                    state.receivedBytes = nextSize
                     let now = ProcessInfo.processInfo.systemUptime
                     if now - state.lastProgressEmitTime >= 0.08 || state.receivedBytes >= state.metadata.sizeBytes {
                         state.lastProgressEmitTime = now
-                        let ep = endpointId ?? ""
+                        let ep = _endpointId ?? ""
                         let total = max(state.metadata.sizeBytes, state.receivedBytes)
-                        let fileName = state.metadata.fileName
-                        let received = state.receivedBytes
-                        Task { @MainActor [weak owner] in
-                            owner?.onIncomingProgress?(ep, frame.payloadId, received, total)
-                            _ = fileName
-                        }
+                        emitTuple = (ep, state.receivedBytes, total)
                     }
                 } catch {
                     incoming.removeValue(forKey: frame.payloadId)
+                    writeFailed = true
+                }
+                lock.unlock()
+
+                if writeFailed {
                     try? state.handle.close()
                     try? FileManager.default.removeItem(at: state.tempURL)
-                }
-
-            case .fileEnd:
-                guard let state = incoming.removeValue(forKey: frame.payloadId) else { return }
-                try? state.handle.synchronize()
-                try? state.handle.close()
-                let corrected = HandShareFileMetadata.corrected(forFileAt: state.tempURL, metadata: state.metadata)
-                let finalURL = renameWithCorrectedExt(tempURL: state.tempURL, metadata: corrected, payloadId: frame.payloadId)
-                sendFrameAsync(type: LanFrameType.fileAck.rawValue, payloadId: frame.payloadId, body: Data([1]))
-                if let ep = endpointId {
-                    let peerName = owner.peerName(for: ep)
-                    let item = StagedIncomingItem(fileURL: finalURL, metadata: corrected, senderName: peerName)
-                    let total = max(corrected.sizeBytes, state.receivedBytes)
+                    sendFrameAsync(type: LanFrameType.fileAck.rawValue, payloadId: frame.payloadId, body: Data([0]))
+                } else if let emitTuple {
                     Task { @MainActor [weak owner] in
-                        owner?.onIncomingProgress?(ep, frame.payloadId, state.receivedBytes, total)
-                        owner?.onIncomingFileReady?(ep, item)
+                        owner?.onIncomingProgress?(emitTuple.0, frame.payloadId, emitTuple.1, emitTuple.2)
                     }
                 }
 
+            case .fileEnd:
+                lock.lock()
+                let stateOpt = incoming.removeValue(forKey: frame.payloadId)
+                let ep = _endpointId
+                lock.unlock()
+                guard let state = stateOpt else { return }
+
+                try? state.handle.synchronize()
+                try? state.handle.close()
+                guard let ep else {
+                    try? FileManager.default.removeItem(at: state.tempURL)
+                    return
+                }
+                let corrected = HandShareFileMetadata.corrected(forFileAt: state.tempURL, metadata: state.metadata)
+                let finalURL = renameWithCorrectedExt(tempURL: state.tempURL, metadata: corrected, payloadId: frame.payloadId)
+                sendFrameAsync(type: LanFrameType.fileAck.rawValue, payloadId: frame.payloadId, body: Data([1]))
+                let peerName = owner.peerName(for: ep)
+                let receivedBytes = state.receivedBytes
+                let item = StagedIncomingItem(fileURL: finalURL, metadata: corrected, senderName: peerName)
+                let total = max(corrected.sizeBytes, receivedBytes)
+                Task { @MainActor [weak owner] in
+                    owner?.onIncomingProgress?(ep, frame.payloadId, receivedBytes, total)
+                    owner?.onIncomingFileReady?(ep, item)
+                }
+
             case .fileAck:
-                sendLock.lock()
+                lock.lock()
                 let sem = ackWaiters.removeValue(forKey: frame.payloadId)
-                sendLock.unlock()
+                lock.unlock()
                 sem?.signal()
             }
         }
@@ -322,11 +467,11 @@ final class LanTransportService: ObservableObject {
 
         private func cleanHostIp(_ raw: String?) -> String? {
             guard var raw, !raw.isEmpty else { return nil }
-            if let pct = raw.firstIndex(of: "%") {
-                raw = String(raw[..<pct])
-            }
             if raw.hasPrefix("::ffff:") {
                 raw = String(raw.dropFirst("::ffff:".count))
+            }
+            if !raw.lowercased().hasPrefix("fe80:"), let pct = raw.firstIndex(of: "%") {
+                raw = String(raw[..<pct])
             }
             return raw
         }
@@ -334,6 +479,22 @@ final class LanTransportService: ObservableObject {
 
     private nonisolated(unsafe) var cachedDeviceName: String = "iPhone"
     private nonisolated(unsafe) var cachedTcpPort: Int = LanProtocol.tcpPort
+    private nonisolated(unsafe) var payloadCounter: Int64 = 0
+
+    nonisolated static func incomingCacheDirectory() -> URL {
+        let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return cacheDir.appendingPathComponent("lan_incoming", isDirectory: true)
+    }
+
+    private nonisolated func nextPayloadId() -> Int64 {
+        stateLock.lock()
+        payloadCounter += 1
+        let seq = payloadCounter
+        stateLock.unlock()
+        let base = Int64(Date().timeIntervalSince1970 * 1_000_000) & 0x00FF_FFFF_FFFF
+        return (base << 16) ^ seq
+    }
 
     private init() {
         let key = "hs_lan_peer_id"
@@ -355,19 +516,30 @@ final class LanTransportService: ObservableObject {
         let effective = trimmed.isEmpty ? "iPhone" : trimmed
         stateLock.lock()
         cachedDeviceName = effective
+        let activeSessions = Array(sessions.values)
         stateLock.unlock()
+
+        tcpListener?.service = NWListener.Service(
+            name: Self.bonjourServiceName(forPeerId: localPeerId),
+            type: LanProtocol.nsdServiceType
+        )
+        for sess in activeSessions {
+            sess.sendHello(owner: self)
+        }
         triggerBeaconNow()
     }
 
     func start() {
         if isStarted { return }
         isStarted = true
+        tcpFallbackAttempted = false
+        cleanupIncomingCache()
         stateLock.lock()
         cachedDeviceName = AppPreferences.shared.deviceName
         stateLock.unlock()
         updateLocalIPAddress()
         startPathMonitor()
-        startTcpServer()
+        startTcpServer(useFixedPort: true)
         startBonjourBrowser()
         startUdpDiscovery()
         startBeaconTimer()
@@ -376,7 +548,10 @@ final class LanTransportService: ObservableObject {
     func stop() {
         guard isStarted else { return }
         isStarted = false
+        udpLock.lock()
         udpStopFlag = true
+        udpSocketFd = -1
+        udpLock.unlock()
 
         beaconTimer?.cancel()
         beaconTimer = nil
@@ -387,15 +562,11 @@ final class LanTransportService: ObservableObject {
         pathMonitor?.cancel()
         pathMonitor = nil
 
-        if udpSocketFd >= 0 {
-            Darwin.close(udpSocketFd)
-            udpSocketFd = -1
-        }
-
         stateLock.lock()
         let activeSessions = Array(sessions.values) + pendingOutbound
         sessions.removeAll()
         pendingOutbound.removeAll()
+        recentBonjourDials.removeAll()
         stateLock.unlock()
 
         for s in activeSessions { s.close(notify: false) }
@@ -414,51 +585,46 @@ final class LanTransportService: ObservableObject {
     }
 
     func triggerBeaconNow() {
-        ioQueue.async { [weak self] in
+        txQueue.async { [weak self] in
             self?.sendUdpBeaconPacket()
         }
     }
 
     func connectToPeer(_ peer: HandSharePeer) {
-        ioQueue.async { [weak self] in
+        txQueue.async { [weak self] in
             _ = self?.ensureSessionSync(endpointId: peer.endpointId)
         }
     }
 
     func connectManual(ip: String, port: Int = LanProtocol.tcpPort, completion: @MainActor @escaping (HandSharePeer?) -> Void) {
-        let cleanIp = ip.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanIp.isEmpty else {
+        guard let parsed = LanProtocol.parseHostAndPort(ip, defaultPort: port),
+              (1...65535).contains(parsed.port),
+              let nwPort = NWEndpoint.Port(rawValue: UInt16(parsed.port)) else {
             Task { @MainActor in completion(nil) }
             return
         }
         if !isStarted { start() }
-        ioQueue.async { [weak self] in
+        let cleanIp = parsed.host
+        txQueue.async { [weak self] in
             guard let self else { return }
-            let nwPort = NWEndpoint.Port(rawValue: UInt16(clamping: port)) ?? NWEndpoint.Port(integerLiteral: UInt16(LanProtocol.tcpPort))
             let params = NWParameters.tcp
             if let tcpOpts = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
                 tcpOpts.noDelay = true
             }
             let conn = NWConnection(host: NWEndpoint.Host(cleanIp), port: nwPort, using: params)
-            let session = TcpPeerSession(connection: conn, owner: self)
+            let session = TcpPeerSession(connection: conn, owner: self, isInbound: false)
             session.remoteHost = cleanIp
             self.stateLock.lock()
             self.pendingOutbound.append(session)
             self.stateLock.unlock()
             session.start()
 
-            let deadline = Date().addingTimeInterval(3.5)
-            while Date() < deadline && !session.isClosed {
-                if let ep = session.endpointId {
-                    let matched = self.buildPeerSnapshotList().first(where: { $0.endpointId == ep })
-                    Task { @MainActor in completion(matched) }
-                    return
-                }
-                Thread.sleep(forTimeInterval: 0.03)
+            if let ep = session.waitUntilHello(timeout: 3.5) {
+                let matched = self.buildPeerSnapshotList().first(where: { $0.endpointId == ep })
+                Task { @MainActor in completion(matched) }
+                return
             }
-            if session.endpointId == nil {
-                session.close(notify: false)
-            }
+            session.close(notify: false)
             Task { @MainActor in completion(nil) }
         }
     }
@@ -474,7 +640,7 @@ final class LanTransportService: ObservableObject {
     func sendControlMessage(endpointId: String, command: String) {
         let normalized = LanProtocol.normalizeControlCommand(command)
         let data = Data(normalized.utf8)
-        ioQueue.async { [weak self] in
+        txQueue.async { [weak self] in
             guard let self, let sess = self.ensureSessionSync(endpointId: endpointId) else { return }
             sess.sendFrameAsync(type: LanFrameType.ctrl.rawValue, payloadId: 0, body: data)
         }
@@ -487,7 +653,7 @@ final class LanTransportService: ObservableObject {
         onProgress: @escaping @Sendable (Int64, Int64) -> Void
     ) async -> Bool {
         await withCheckedContinuation { cont in
-            ioQueue.async { [weak self] in
+            txQueue.async { [weak self] in
                 guard let self else {
                     cont.resume(returning: false)
                     return
@@ -497,11 +663,15 @@ final class LanTransportService: ObservableObject {
                     cont.resume(returning: false)
                     return
                 }
-                defer { try? handle.close() }
+                sess.beginTx()
+                defer {
+                    sess.endTx()
+                    try? handle.close()
+                }
 
-                let payloadId = Int64(Date().timeIntervalSince1970 * 1_000_000) & 0x7FFF_FFFF_FFFF_FFFF
+                let payloadId = self.nextPayloadId()
                 let finalMeta = HandShareFileMetadata(
-                    fileName: metadata.fileName,
+                    fileName: LanProtocol.sanitizeFilename(metadata.fileName),
                     mimeType: metadata.mimeType,
                     sizeBytes: metadata.sizeBytes,
                     payloadId: payloadId
@@ -518,7 +688,9 @@ final class LanTransportService: ObservableObject {
                 onProgress(0, total)
 
                 while true {
-                    let chunk = handle.readData(ofLength: LanProtocol.fileChunkSize)
+                    let chunk = autoreleasepool {
+                        handle.readData(ofLength: LanProtocol.fileChunkSize)
+                    }
                     if chunk.isEmpty { break }
                     if !sess.sendFrame(type: LanFrameType.fileChunk.rawValue, payloadId: payloadId, body: chunk) {
                         sess.popAck(payloadId: payloadId)
@@ -536,8 +708,12 @@ final class LanTransportService: ObservableObject {
                     cont.resume(returning: false)
                     return
                 }
-                _ = ackSem.wait(timeout: .now() + 3.0)
+                let ackWait = ackSem.wait(timeout: .now() + 3.5)
                 sess.popAck(payloadId: payloadId)
+                if ackWait != .success && sess.isClosed {
+                    cont.resume(returning: false)
+                    return
+                }
                 onProgress(sent, max(total, sent))
                 cont.resume(returning: true)
             }
@@ -565,17 +741,18 @@ final class LanTransportService: ObservableObject {
                 self.isWifiAvailable = isWifiOrEth || (path.status == .satisfied && self.localIPAddress != nil)
             }
         }
-        monitor.start(queue: ioQueue)
+        monitor.start(queue: nwQueue)
         pathMonitor = monitor
     }
 
-    private func startTcpServer() {
+    private func startTcpServer(useFixedPort: Bool) {
         let params = NWParameters.tcp
         if let tcpOpts = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
             tcpOpts.noDelay = true
         }
         let listener: NWListener?
-        if let port = NWEndpoint.Port(rawValue: UInt16(LanProtocol.tcpPort)),
+        if useFixedPort,
+           let port = NWEndpoint.Port(rawValue: UInt16(LanProtocol.tcpPort)),
            let l = try? NWListener(using: params, on: port) {
             listener = l
         } else {
@@ -586,7 +763,7 @@ final class LanTransportService: ObservableObject {
             return
         }
         listener.service = NWListener.Service(
-            name: "HandShare-\(localPeerId.prefix(10))",
+            name: Self.bonjourServiceName(forPeerId: localPeerId),
             type: LanProtocol.nsdServiceType
         )
         listener.stateUpdateHandler = { [weak self] state in
@@ -597,22 +774,43 @@ final class LanTransportService: ObservableObject {
                 self.stateLock.lock()
                 self.cachedTcpPort = p
                 self.stateLock.unlock()
-                Task { @MainActor in self.activeTcpPort = p }
+                Task { @MainActor in
+                    self.activeTcpPort = p
+                    self.lastNetworkError = nil
+                }
+            case let .waiting(err):
+                if useFixedPort && !self.tcpFallbackAttempted {
+                    self.tcpFallbackAttempted = true
+                    listener.cancel()
+                    Task { @MainActor [weak self] in
+                        self?.startTcpServer(useFixedPort: false)
+                    }
+                } else {
+                    Task { @MainActor in self.lastNetworkError = err.localizedDescription }
+                }
             case let .failed(err):
-                Task { @MainActor in self.lastNetworkError = err.localizedDescription }
+                if useFixedPort && !self.tcpFallbackAttempted {
+                    self.tcpFallbackAttempted = true
+                    listener.cancel()
+                    Task { @MainActor [weak self] in
+                        self?.startTcpServer(useFixedPort: false)
+                    }
+                } else {
+                    Task { @MainActor in self.lastNetworkError = err.localizedDescription }
+                }
             default:
                 break
             }
         }
         listener.newConnectionHandler = { [weak self] conn in
             guard let self else { return }
-            let session = TcpPeerSession(connection: conn, owner: self)
+            let session = TcpPeerSession(connection: conn, owner: self, isInbound: true)
             self.stateLock.lock()
             self.pendingOutbound.append(session)
             self.stateLock.unlock()
             session.start()
         }
-        listener.start(queue: ioQueue)
+        listener.start(queue: nwQueue)
         tcpListener = listener
     }
 
@@ -621,19 +819,37 @@ final class LanTransportService: ObservableObject {
         let browser = NWBrowser(for: .bonjour(type: LanProtocol.nsdServiceType, domain: nil), using: params)
         browser.browseResultsChangedHandler = { [weak self] results, _ in
             guard let self else { return }
+            let now = Date()
             for res in results {
-                if case let .service(name, _, _, _) = res.endpoint,
-                   name.contains(self.localPeerId.prefix(10)) {
+                guard case let .service(name, _, _, _) = res.endpoint else { continue }
+                if Self.shouldIgnoreBonjourService(name: name, localPeerId: self.localPeerId) {
                     continue
                 }
-                self.resolveBonjourEndpoint(res.endpoint)
+                self.stateLock.lock()
+                let lastDial = self.recentBonjourDials[name]
+                let alreadyConnectedByName = self.peerRecords.values.contains { rec in
+                    (rec.name == name || name.hasSuffix(rec.peerId)) &&
+                    (self.sessions[rec.endpointId]?.isClosed == false)
+                }
+                let shouldSkip = alreadyConnectedByName || (lastDial != nil && now.timeIntervalSince(lastDial!) < 4.0)
+                if !shouldSkip {
+                    self.recentBonjourDials[name] = now
+                }
+                self.stateLock.unlock()
+
+                if !shouldSkip {
+                    self.resolveBonjourEndpoint(res.endpoint)
+                }
             }
         }
-        browser.start(queue: ioQueue)
+        browser.start(queue: nwQueue)
         bonjourBrowser = browser
     }
 
     private func restartBonjourBrowser() {
+        stateLock.lock()
+        recentBonjourDials.removeAll()
+        stateLock.unlock()
         bonjourBrowser?.cancel()
         bonjourBrowser = nil
         startBonjourBrowser()
@@ -645,7 +861,7 @@ final class LanTransportService: ObservableObject {
             tcpOpts.noDelay = true
         }
         let conn = NWConnection(to: endpoint, using: params)
-        let session = TcpPeerSession(connection: conn, owner: self)
+        let session = TcpPeerSession(connection: conn, owner: self, isInbound: false)
         stateLock.lock()
         pendingOutbound.append(session)
         stateLock.unlock()
@@ -687,12 +903,24 @@ final class LanTransportService: ObservableObject {
                 }
             }
 
+            self.udpLock.lock()
             self.udpSocketFd = fd
+            self.udpLock.unlock()
+
+            defer {
+                self.udpLock.lock()
+                if self.udpSocketFd == fd {
+                    self.udpSocketFd = -1
+                }
+                Darwin.close(fd)
+                self.udpLock.unlock()
+            }
+
             var buf = [UInt8](repeating: 0, count: 4096)
 
             while self.isStarted && !self.udpStopFlag {
                 var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-                let ready = Darwin.poll(&pfd, 1, 500)
+                let ready = Darwin.poll(&pfd, 1, 250)
                 if ready <= 0 { continue }
 
                 var senderAddr = sockaddr_in()
@@ -719,7 +947,7 @@ final class LanTransportService: ObservableObject {
     }
 
     private func startBeaconTimer() {
-        let timer = DispatchSource.makeTimerSource(queue: ioQueue)
+        let timer = DispatchSource.makeTimerSource(queue: txQueue)
         timer.schedule(deadline: .now() + 0.2, repeating: 1.5)
         var tick = 0
         timer.setEventHandler { [weak self] in
@@ -736,14 +964,18 @@ final class LanTransportService: ObservableObject {
     }
 
     private nonisolated func sendUdpBeaconPacket() {
-        let fd = udpSocketFd
-        guard fd >= 0 else { return }
         let payload = LanProtocol.encodeHelloJson(buildLocalBeaconSync())
         var targets = broadcastAddresses()
         if !targets.contains("255.255.255.255") {
             targets.append("255.255.255.255")
         }
 
+        udpLock.lock()
+        let fd = udpSocketFd
+        guard fd >= 0 && !udpStopFlag else {
+            udpLock.unlock()
+            return
+        }
         payload.withUnsafeBytes { rawBuf in
             guard let ptr = rawBuf.baseAddress else { return }
             for ip in targets {
@@ -759,6 +991,7 @@ final class LanTransportService: ObservableObject {
                 }
             }
         }
+        udpLock.unlock()
     }
 
     private nonisolated func sendPings() {
@@ -778,37 +1011,36 @@ final class LanTransportService: ObservableObject {
             stateLock.unlock()
             return existing
         }
-        guard let record = peerRecords[endpointId], !record.ip.isEmpty, record.ip != "local" else {
+        guard let record = peerRecords[endpointId], !record.ip.isEmpty, record.ip != "local",
+              (1...65535).contains(record.tcpPort),
+              let nwPort = NWEndpoint.Port(rawValue: UInt16(record.tcpPort)) else {
             stateLock.unlock()
             return nil
         }
         let ip = record.ip
-        let port = record.tcpPort
         stateLock.unlock()
 
-        let nwPort = NWEndpoint.Port(rawValue: UInt16(clamping: port)) ?? NWEndpoint.Port(integerLiteral: UInt16(LanProtocol.tcpPort))
         let params = NWParameters.tcp
         if let tcpOpts = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
             tcpOpts.noDelay = true
         }
         let conn = NWConnection(host: NWEndpoint.Host(ip), port: nwPort, using: params)
-        let session = TcpPeerSession(connection: conn, owner: self)
+        let session = TcpPeerSession(connection: conn, owner: self, isInbound: false)
         session.remoteHost = ip
         stateLock.lock()
         pendingOutbound.append(session)
         stateLock.unlock()
         session.start()
 
-        let deadline = Date().addingTimeInterval(3.0)
-        while Date() < deadline && !session.isClosed {
-            if session.endpointId == endpointId {
-                return session
-            }
-            Thread.sleep(forTimeInterval: 0.025)
+        if session.waitUntilHello(timeout: 3.0) == endpointId {
+            return session
         }
         stateLock.lock()
         let active = sessions[endpointId]
         stateLock.unlock()
+        if active !== session {
+            session.close(notify: false)
+        }
         return active
     }
 
@@ -845,38 +1077,74 @@ final class LanTransportService: ObservableObject {
         if changed { emitPeers() }
     }
 
-    private nonisolated func registerConnectedSession(_ session: TcpPeerSession, beacon: LanPeerBeacon, ip: String) {
+    @discardableResult
+    private nonisolated func registerConnectedSession(_ session: TcpPeerSession, beacon: LanPeerBeacon, ip: String) -> Bool {
         let ep = LanProtocol.endpointId(forPeerId: beacon.id)
         let now = Date()
         stateLock.lock()
         pendingOutbound.removeAll { $0 === session }
         session.endpointId = ep
+
         let prev = sessions[ep]
-        sessions[ep] = session
-        peerRecords[ep] = PeerRecord(
-            endpointId: ep,
-            peerId: beacon.id,
-            name: beacon.name,
-            ip: ip,
-            tcpPort: beacon.tcpPort,
-            isDesktop: beacon.isDesktop,
-            osName: beacon.os,
-            lastSeen: now
-        )
+        var sessionToClose: TcpPeerSession?
+        var accepted = true
+
+        if let prev, prev !== session, !prev.isClosed {
+            if prev.isTransferring {
+                accepted = false
+            } else if prev.isInbound != session.isInbound {
+                let keepOutbound = (localPeerId < beacon.id)
+                let keepPrev = (prev.isInbound == !keepOutbound)
+                if keepPrev {
+                    accepted = false
+                } else {
+                    sessionToClose = prev
+                    sessions[ep] = session
+                }
+            } else {
+                sessionToClose = prev
+                sessions[ep] = session
+            }
+        } else {
+            sessions[ep] = session
+        }
+
+        if let existing = peerRecords[ep] {
+            existing.name = beacon.name
+            existing.ip = ip
+            existing.tcpPort = beacon.tcpPort
+            existing.isDesktop = beacon.isDesktop
+            existing.osName = beacon.os
+            existing.lastSeen = now
+        } else {
+            peerRecords[ep] = PeerRecord(
+                endpointId: ep,
+                peerId: beacon.id,
+                name: beacon.name,
+                ip: ip,
+                tcpPort: beacon.tcpPort,
+                isDesktop: beacon.isDesktop,
+                osName: beacon.os,
+                lastSeen: now
+            )
+        }
         stateLock.unlock()
 
-        if let prev, prev !== session {
-            prev.close(notify: false)
+        if let sessionToClose, sessionToClose !== session {
+            sessionToClose.close(notify: false)
         }
         emitPeers()
-        let snapshot = buildPeerSnapshotList().first(where: { $0.endpointId == ep })
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.connectedEndpointId = ep
-            if let snapshot {
-                self.onPeerConnected?(snapshot)
+        if accepted {
+            let snapshot = buildPeerSnapshotList().first(where: { $0.endpointId == ep })
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.connectedEndpointId = ep
+                if let snapshot {
+                    self.onPeerConnected?(snapshot)
+                }
             }
         }
+        return accepted
     }
 
     private nonisolated func handleSessionClosed(_ session: TcpPeerSession, notify: Bool) {
@@ -887,14 +1155,23 @@ final class LanTransportService: ObservableObject {
             sessions.removeValue(forKey: ep)
             removedEp = ep
         }
+        let nextEp = sessions.keys.first
         stateLock.unlock()
         emitPeers()
         if notify, let removedEp {
             Task { @MainActor [weak self] in
                 if self?.connectedEndpointId == removedEp {
-                    self?.connectedEndpointId = self?.sessions.keys.first
+                    self?.connectedEndpointId = nextEp
                 }
             }
+        }
+    }
+
+    private nonisolated func cleanupIncomingCache() {
+        let dir = Self.incomingCacheDirectory()
+        guard let urls = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
+        for url in urls {
+            try? FileManager.default.removeItem(at: url)
         }
     }
 

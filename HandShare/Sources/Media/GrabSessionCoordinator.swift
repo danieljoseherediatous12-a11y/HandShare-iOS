@@ -42,12 +42,18 @@ final class GrabSessionCoordinator: ObservableObject {
 
     @Published var isRadarActive: Bool = false
     @Published var isEdgeGlowVisible: Bool = false
-    @Published var isHoldingCard: Bool = false
+    @Published var isHoldingCard: Bool = false {
+        didSet {
+            detector.allowOkHaptic = isHoldingCard
+        }
+    }
     @Published var isHeldCardDocked: Bool = false
     @Published var showAlreadySelectedPill: Bool = false
     @Published var floatingPreviewImage: UIImage?
     @Published var activeCatchPreviewItem: StagedIncomingItem?
     @Published var caughtBannerMessage: String?
+    @Published var autoOpenedAsset: PHAsset?
+    @Published private(set) var fallbackPickedCount: Int = 0
 
     let lan = LanTransportService.shared
     let photos = PhotoLibraryService.shared
@@ -57,6 +63,10 @@ final class GrabSessionCoordinator: ObservableObject {
 
     private var cancellables = Set<AnyCancellable>()
     private var lastCatchTime: Date = .distantPast
+    private var lastCatchPeerEndpointId: String?
+    private var lastIncomingSenderEndpointId: String?
+    private var lastArmedPeerEndpointId: String?
+    private var previewTempFileURLs: [URL] = []
     private var lastHandledGrabSeq: Int64 = 0
     private var radarTimeoutWorkItem: DispatchWorkItem?
     private var catchTimeoutWorkItem: DispatchWorkItem?
@@ -66,10 +76,14 @@ final class GrabSessionCoordinator: ObservableObject {
     private var sendQueueTask: Task<Void, Never>?
     private var pendingOutgoingPayloads: [PendingOutgoingPayload] = []
     private var isSendingBatch = false
-    private var streamCompletedDelivery = false
     private var dropConfirmedByReceiver = false
 
+    var heldCardStackCount: Int {
+        max(1, grabbedAssets.count + fallbackPickedCount)
+    }
+
     private init() {
+        PhotoLibraryService.cleanupTemporaryFiles()
         wireLanCallbacks()
         wireGestureCallbacks()
     }
@@ -171,7 +185,6 @@ final class GrabSessionCoordinator: ObservableObject {
         isHeldCardDocked = !fromViewer
         status = .photoGrabbed
         dropConfirmedByReceiver = false
-        streamCompletedDelivery = false
         HapticEngine.shared.grabSuccess()
 
         Task {
@@ -184,29 +197,31 @@ final class GrabSessionCoordinator: ObservableObject {
     func grabMultipleAssets(_ assets: [PHAsset]) {
         guard !assets.isEmpty else { return }
         if status == .waitingToCatch || isInPostCatchCooldown() { return }
-        for asset in assets where !isAlreadyGrabbed(asset) {
-            grabbedAssets.append(asset)
+        let newAssets = assets.filter { !isAlreadyGrabbed($0) }
+        guard !newAssets.isEmpty else {
+            triggerAlreadySelectedPill()
+            return
         }
-        guard let last = assets.last else { return }
+        grabbedAssets.append(contentsOf: newAssets)
+        guard let last = newAssets.last else { return }
         isHoldingCard = true
         isHeldCardDocked = false
         status = .photoGrabbed
         dropConfirmedByReceiver = false
-        streamCompletedDelivery = false
         HapticEngine.shared.grabSuccess()
         Task {
             await loadFloatingPreview(for: last)
         }
-        for asset in assets {
+        for asset in newAssets {
             queueAndSendAsset(asset)
         }
     }
 
     private func loadFloatingPreview(for asset: PHAsset) async {
-        if let full = await photos.requestFullImage(for: asset) {
-            floatingPreviewImage = full
-        } else if let thumb = await requestThumbnailAsync(for: asset) {
+        if let thumb = await requestThumbnailAsync(for: asset, size: CGSize(width: 600, height: 600)) {
             floatingPreviewImage = thumb
+        } else if let full = await photos.requestFullImage(for: asset) {
+            floatingPreviewImage = full
         }
     }
 
@@ -247,11 +262,11 @@ final class GrabSessionCoordinator: ObservableObject {
         }
         guard !stagedPayloads.isEmpty else { return }
 
+        fallbackPickedCount += stagedPayloads.count
         isHoldingCard = true
         isHeldCardDocked = false
         status = .photoGrabbed
         dropConfirmedByReceiver = false
-        streamCompletedDelivery = false
         HapticEngine.shared.grabSuccess()
         if let lastPreview = stagedPayloads.last(where: { $0.2 != nil })?.2, floatingPreviewImage == nil {
             floatingPreviewImage = lastPreview
@@ -265,18 +280,10 @@ final class GrabSessionCoordinator: ObservableObject {
     }
 
     private func stagePickerItemToTempFile(_ item: PhotosPickerItem) async -> (URL, HandShareFileMetadata, UIImage?)? {
-        var fileURL: URL?
-        if let picked = try? await item.loadTransferable(type: PickedMediaFile.self) {
-            fileURL = picked.url
-        } else if let data = try? await item.loadTransferable(type: Data.self) {
-            let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "bin"
-            let url = FileManager.default.temporaryDirectory
-                .appendingPathComponent("picker_\(UUID().uuidString).\(ext)")
-            if (try? data.write(to: url)) != nil {
-                fileURL = url
-            }
+        guard let picked = try? await item.loadTransferable(type: PickedMediaFile.self) else {
+            return nil
         }
-        guard let url = fileURL else { return nil }
+        let url = picked.url
         let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
         let sizeBytes = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
         guard sizeBytes > 0 else {
@@ -310,11 +317,13 @@ final class GrabSessionCoordinator: ObservableObject {
         clearPendingPayloads()
         isSendingBatch = false
         grabbedAssets.removeAll()
+        fallbackPickedCount = 0
         floatingPreviewImage = nil
         isHoldingCard = false
         isHeldCardDocked = false
         isEdgeGlowVisible = false
         showAlreadySelectedPill = false
+        lastArmedPeerEndpointId = nil
         status = .idle
         transferState = .idle
         lastHandledGrabSeq = 0
@@ -329,44 +338,77 @@ final class GrabSessionCoordinator: ObservableObject {
     func commitCatchNow() {
         guard !stagedIncoming.isEmpty else { return }
         let items = stagedIncoming
+        let senderEp = lastIncomingSenderEndpointId ?? selectedPeer()?.endpointId
         stagedIncoming.removeAll()
         catchTimeoutWorkItem?.cancel()
         catchTimeoutWorkItem = nil
         isEdgeGlowVisible = false
         lastCatchTime = Date()
+        lastCatchPeerEndpointId = senderEp
         status = .photoCaught
         HapticEngine.shared.teleportSuccess()
 
-        if let peer = selectedPeer() {
-            lan.sendControlMessage(endpointId: peer.endpointId, command: "DROP_CONFIRMED")
-        }
-
-        if let last = items.last {
-            activeCatchPreviewItem = last
-            caughtBannerMessage = items.count > 1
-                ? "\(items.count) archivos guardados en Fotos"
-                : "\(last.metadata.fileName) guardado"
+        if let senderEp {
+            lan.sendControlMessage(endpointId: senderEp, command: "DROP_CONFIRMED")
         }
 
         Task {
+            var savedCount = 0
+            var firstSavedAssetId: String?
+            var lastSavedItem: StagedIncomingItem?
+
             for item in items {
                 let assetId = await photos.saveMediaToPhotosLibrary(fileURL: item.fileURL, metadata: item.metadata)
+                let savedOk = (assetId != nil)
                 history.recordTransfer(
                     fileName: item.metadata.fileName,
                     mimeType: item.metadata.mimeType,
                     sizeBytes: item.metadata.sizeBytes,
                     remoteName: item.senderName,
                     isSender: false,
-                    success: true,
+                    success: savedOk,
                     localAssetIdentifier: assetId,
                     cachedRelativePath: nil
                 )
-                prefs.receivedCount += 1
-                try? FileManager.default.removeItem(at: item.fileURL)
+                if savedOk {
+                    savedCount += 1
+                    if firstSavedAssetId == nil { firstSavedAssetId = assetId }
+                    lastSavedItem = item
+                    prefs.receivedCount += 1
+                    previewTempFileURLs.append(item.fileURL)
+                } else {
+                    try? FileManager.default.removeItem(at: item.fileURL)
+                }
             }
+
+            if savedCount > 0, let last = lastSavedItem {
+                if prefs.autoOpenReceivedMedia,
+                   let id = firstSavedAssetId,
+                   let savedAsset = photos.asset(forIdentifier: id) {
+                    cleanupPreviewTempFiles()
+                    autoOpenedAsset = savedAsset
+                    activeCatchPreviewItem = nil
+                    caughtBannerMessage = nil
+                } else {
+                    activeCatchPreviewItem = last
+                    caughtBannerMessage = savedCount > 1
+                        ? "\(savedCount) archivos guardados en Fotos"
+                        : "\(last.metadata.fileName) guardado"
+                }
+            } else {
+                transferState = .failed("No se pudo guardar en Fototeca (revisa permisos o formato)")
+                status = .failed("No se pudo guardar en Fototeca")
+                activeCatchPreviewItem = nil
+                caughtBannerMessage = nil
+            }
+
             try? await Task.sleep(nanoseconds: 2_400_000_000)
-            if status == .photoCaught {
-                status = .idle
+            if status == .photoCaught || (status != .waitingToCatch && !isHoldingCard) {
+                if case .failed = status {
+                    status = .idle
+                } else if status == .photoCaught {
+                    status = .idle
+                }
                 if !isHoldingCard {
                     detector.stop()
                 }
@@ -377,6 +419,14 @@ final class GrabSessionCoordinator: ObservableObject {
     func dismissCatchPreview() {
         activeCatchPreviewItem = nil
         caughtBannerMessage = nil
+        cleanupPreviewTempFiles()
+    }
+
+    private func cleanupPreviewTempFiles() {
+        for url in previewTempFileURLs {
+            try? FileManager.default.removeItem(at: url)
+        }
+        previewTempFileURLs.removeAll()
     }
 
     func triggerAlreadySelectedPill() {
@@ -393,9 +443,9 @@ final class GrabSessionCoordinator: ObservableObject {
         Date().timeIntervalSince(lastCatchTime) < 8.0
     }
 
-    private func requestThumbnailAsync(for asset: PHAsset) async -> UIImage? {
+    private func requestThumbnailAsync(for asset: PHAsset, size: CGSize = CGSize(width: 480, height: 480)) async -> UIImage? {
         await withCheckedContinuation { cont in
-            photos.requestThumbnail(for: asset, targetSize: CGSize(width: 480, height: 480)) { img in
+            photos.requestThumbnail(for: asset, targetSize: size) { img in
                 cont.resume(returning: img)
             }
         }
@@ -413,10 +463,14 @@ final class GrabSessionCoordinator: ObservableObject {
             }
         }
 
-        lan.onControlMessage = { [weak self] _, cmd in
+        lan.onControlMessage = { [weak self] senderEp, cmd in
             guard let self else { return }
             switch cmd {
             case "PHOTO_ARMED_IN_HAND":
+                if self.isHoldingCard || self.status.isSenderHolding {
+                    return
+                }
+                self.lastIncomingSenderEndpointId = senderEp
                 self.enterWaitingToCatchMode()
             case "CANCEL_ARMED":
                 if self.status == .waitingToCatch {
@@ -430,7 +484,9 @@ final class GrabSessionCoordinator: ObservableObject {
             case "DROP_CONFIRMED":
                 self.dropConfirmedByReceiver = true
                 HapticEngine.shared.teleportSuccess()
-                self.completeHeldDelivery()
+                if !self.isSendingBatch && self.pendingOutgoingPayloads.isEmpty {
+                    self.completeHeldDelivery()
+                }
             default:
                 break
             }
@@ -440,34 +496,46 @@ final class GrabSessionCoordinator: ObservableObject {
             self?.transferState = .receiving(fileName: "Recibiendo...", bytesTransferred: transferred, totalBytes: total)
         }
 
-        lan.onIncomingFileReady = { [weak self] _, item in
+        lan.onIncomingFileReady = { [weak self] senderEp, item in
             guard let self else { return }
-            if Date().timeIntervalSince(self.lastCatchTime) < 14.0 && self.status != .waitingToCatch {
-                // Part of an already-caught batch arriving shortly after catch
+            self.lastIncomingSenderEndpointId = senderEp
+            let withinBatchFollowUp = self.lastCatchPeerEndpointId == senderEp &&
+                Date().timeIntervalSince(self.lastCatchTime) < 14.0 &&
+                self.status != .waitingToCatch
+            if withinBatchFollowUp {
                 Task {
                     let assetId = await self.photos.saveMediaToPhotosLibrary(fileURL: item.fileURL, metadata: item.metadata)
+                    let savedOk = (assetId != nil)
                     self.history.recordTransfer(
                         fileName: item.metadata.fileName,
                         mimeType: item.metadata.mimeType,
                         sizeBytes: item.metadata.sizeBytes,
                         remoteName: item.senderName,
                         isSender: false,
-                        success: true,
+                        success: savedOk,
                         localAssetIdentifier: assetId,
                         cachedRelativePath: nil
                     )
-                    self.prefs.receivedCount += 1
+                    if savedOk {
+                        self.prefs.receivedCount += 1
+                        self.lan.sendControlMessage(endpointId: senderEp, command: "DROP_CONFIRMED")
+                        self.transferState = .completed(fileName: item.metadata.fileName, isSender: false)
+                    } else {
+                        self.transferState = .failed("No se pudo guardar \(item.metadata.fileName)")
+                    }
                     try? FileManager.default.removeItem(at: item.fileURL)
                 }
-                self.transferState = .completed(fileName: item.metadata.fileName, isSender: false)
                 return
             }
 
+            let wasOpenHand = self.detector.handVisible &&
+                (self.detector.gestureState == .handOpen || self.detector.gestureState == .released)
             self.stagedIncoming.append(item)
             self.transferState = .completed(fileName: item.metadata.fileName, isSender: false)
-            self.enterWaitingToCatchMode()
-            if self.detector.handVisible &&
-                (self.detector.gestureState == .handOpen || self.detector.gestureState == .released) {
+            if self.status != .waitingToCatch {
+                self.enterWaitingToCatchMode()
+            }
+            if wasOpenHand {
                 self.commitCatchNow()
             }
         }
@@ -628,7 +696,10 @@ final class GrabSessionCoordinator: ObservableObject {
                 }
                 defer { try? FileManager.default.removeItem(at: tempURL) }
 
-                lan.sendControlMessage(endpointId: peer.endpointId, command: "PHOTO_ARMED_IN_HAND")
+                if lastArmedPeerEndpointId != peer.endpointId {
+                    lastArmedPeerEndpointId = peer.endpointId
+                    lan.sendControlMessage(endpointId: peer.endpointId, command: "PHOTO_ARMED_IN_HAND")
+                }
                 let ok = await lan.sendFileBlocking(
                     endpointId: peer.endpointId,
                     fileURL: tempURL,
@@ -656,21 +727,37 @@ final class GrabSessionCoordinator: ObservableObject {
                     prefs.sentCount += 1
                     transferState = .completed(fileName: meta.fileName, isSender: true)
                 } else {
+                    history.recordTransfer(
+                        fileName: meta.fileName,
+                        mimeType: meta.mimeType,
+                        sizeBytes: meta.sizeBytes,
+                        remoteName: peer.name,
+                        isSender: true,
+                        success: false,
+                        localAssetIdentifier: assetId,
+                        cachedRelativePath: nil
+                    )
                     transferState = .failed("Error enviando \(meta.fileName)")
                 }
             }
+            isSendingBatch = false
             if isHoldingCard {
-                status = dropConfirmedByReceiver ? .completed : .photoGrabbed
+                if dropConfirmedByReceiver {
+                    completeHeldDelivery()
+                } else {
+                    status = .photoGrabbed
+                }
             }
         }
     }
 
     private func completeHeldDelivery() {
-        streamCompletedDelivery = true
         isHoldingCard = false
         isHeldCardDocked = false
         isEdgeGlowVisible = false
         grabbedAssets.removeAll()
+        fallbackPickedCount = 0
+        lastArmedPeerEndpointId = nil
         floatingPreviewImage = nil
         clearPendingPayloads()
         status = .completed

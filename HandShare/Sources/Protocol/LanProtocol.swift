@@ -164,23 +164,36 @@ public struct HandShareFileMetadata: Equatable, Sendable {
             detected = nil
         }
 
-        guard let found = detected else { return metadata }
+        guard let found = detected else {
+            return HandShareFileMetadata(
+                fileName: LanProtocol.sanitizeFilename(metadata.fileName),
+                mimeType: metadata.mimeType,
+                sizeBytes: metadata.sizeBytes,
+                payloadId: metadata.payloadId
+            )
+        }
+        let cleanOriginalName = LanProtocol.sanitizeFilename(metadata.fileName)
         let realFamily = found.mime.split(separator: "/").first
         let claimedFamily = metadata.mimeType.split(separator: "/").first
         if realFamily == claimedFamily && metadata.mimeType != "application/octet-stream" {
-            let ext = (metadata.fileName as NSString).pathExtension.lowercased()
+            let ext = (cleanOriginalName as NSString).pathExtension.lowercased()
             if ext.isEmpty {
                 return HandShareFileMetadata(
-                    fileName: "\(metadata.fileName).\(found.ext)",
+                    fileName: "\(cleanOriginalName).\(found.ext)",
                     mimeType: metadata.mimeType,
                     sizeBytes: metadata.sizeBytes,
                     payloadId: metadata.payloadId
                 )
             }
-            return metadata
+            return HandShareFileMetadata(
+                fileName: cleanOriginalName,
+                mimeType: metadata.mimeType,
+                sizeBytes: metadata.sizeBytes,
+                payloadId: metadata.payloadId
+            )
         }
 
-        let base = ((metadata.fileName as NSString).deletingPathExtension)
+        let base = ((cleanOriginalName as NSString).deletingPathExtension)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let safeBase = base.isEmpty ? "handshare_\(Int(Date().timeIntervalSince1970))" : base
         return HandShareFileMetadata(
@@ -201,8 +214,33 @@ public enum LanProtocol {
     public static let nsdServiceType = "_handshare._tcp"
     public static let fileChunkSize = 131_072
     public static let maxFrameBytes = 16 * 1024 * 1024
+    public static let maxFileBytes: Int64 = 2 * 1024 * 1024 * 1024
     public static let frameHeaderSize = 17
     public static let frameMagic: [UInt8] = [0x48, 0x53, 0x50, 0x32] // "HSP2"
+
+    public static func parseHostAndPort(_ raw: String, defaultPort: Int = tcpPort) -> (host: String, port: Int)? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix("["), let closeBracket = trimmed.firstIndex(of: "]") {
+            let host = String(trimmed[trimmed.index(after: trimmed.startIndex)..<closeBracket])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !host.isEmpty else { return nil }
+            let rest = trimmed[trimmed.index(after: closeBracket)...]
+            if rest.hasPrefix(":"), let parsed = Int(rest.dropFirst()), (1...65535).contains(parsed) {
+                return (host, parsed)
+            }
+            return (host, defaultPort)
+        }
+        let colonCount = trimmed.filter { $0 == ":" }.count
+        if colonCount == 1, let colon = trimmed.lastIndex(of: ":") {
+            let host = String(trimmed[..<colon]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let portStr = String(trimmed[trimmed.index(after: colon)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !host.isEmpty, let parsed = Int(portStr), (1...65535).contains(parsed) {
+                return (host, parsed)
+            }
+        }
+        return (trimmed, defaultPort)
+    }
 
     public static func endpointId(forPeerId peerId: String) -> String {
         "\(lanEndpointPrefix)\(peerId)"
